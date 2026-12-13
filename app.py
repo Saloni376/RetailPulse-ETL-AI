@@ -68,7 +68,7 @@ def generate_raw_sources(seed: int = 42):
 if "batch_seed" not in st.session_state:
     st.session_state.batch_seed = 42
 
-default_json_str, default_orders_df = generate_raw_sources(st.session_state.batch_seed)
+default_json_str, default_orders_df = generate_raw_sources(seed=99)
 
 with st.sidebar:
     st.header("📥 1. Feed Data Into Pipeline")
