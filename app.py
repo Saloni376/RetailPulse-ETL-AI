@@ -120,13 +120,22 @@ with st.sidebar:
 raw_json_str, raw_orders_df = generate_raw_sources(st.session_state.batch_seed)
 source_badge = "Simulated Retail Batch"
 
+new_upload_triggered = False
 if data_mode == "Upload Custom JSON / CSV Files":
+    current_files = (
+        uploaded_json_file.name if uploaded_json_file else None,
+        uploaded_csv_file.name if uploaded_csv_file else None,
+    )
     if uploaded_json_file is not None:
         raw_json_str = uploaded_json_file.read().decode("utf-8")
         source_badge = "Custom Uploaded Data"
     if uploaded_csv_file is not None:
         raw_orders_df = pd.read_csv(uploaded_csv_file)
         source_badge = "Custom Uploaded Data"
+
+    if any(current_files) and st.session_state.get("last_uploaded_files") != current_files:
+        st.session_state["last_uploaded_files"] = current_files
+        new_upload_triggered = True
 
 
 # ---------------------------------------------------------
@@ -252,6 +261,9 @@ with st.expander("📖 New Here? How This App Solves a Real E-Commerce Problem (
 try:
     conn, cust_clean, ord_clean, etl_stats = run_etl_pipeline(raw_json_str, raw_orders_df)
     ml_df, model_acc, importance_df = train_churn_model(conn)
+    if new_upload_triggered:
+        st.toast("✅ ETL & ML Pipeline finished on your uploaded data!", icon="🚀")
+        st.success(f"✅ **Data Loaded & Processed!** Cleaned {etl_stats['clean_customers']} customers and {etl_stats['clean_orders']} orders.")
 except Exception as e:
     st.error(f"Error processing uploaded files. Please ensure your JSON/CSV matches the sample template schema. Details: {e}")
     st.stop()
@@ -288,9 +300,11 @@ with tab2:
     st.subheader("SQL Data Warehouse (`dim_customers` + `fact_orders`)")
     st.info(
         "**What this tab does:** Queries the cleaned relational SQLite warehouse using standard SQL. "
-        "**Try it yourself:** Edit the SQL query below (e.g., filter by `WHERE c.membership_tier = 'Gold'` or group by `o.category`) and click **Execute SQL Query**."
+        "**Try it yourself:** Pick a preset query below OR type your own SQL and click **Execute SQL Query**."
     )
-    default_query = """SELECT
+
+    preset_queries = {
+        "1. Revenue by Region & Membership Tier (JOIN + GROUP BY)": """SELECT
     c.region,
     c.membership_tier,
     COUNT(DISTINCT c.customer_id) AS customers,
@@ -299,16 +313,46 @@ with tab2:
 FROM dim_customers c
 JOIN fact_orders o ON c.customer_id = o.customer_id
 GROUP BY c.region, c.membership_tier
-ORDER BY net_revenue DESC;"""
-    user_query = st.text_area("Run Custom Analytical SQL Query:", value=default_query, height=180)
-    if st.button("Execute SQL Query", type="primary"):
+ORDER BY net_revenue DESC;""",
+        "2. Top Product Categories by Net Revenue & Avg Discount": """SELECT
+    o.category,
+    COUNT(o.order_id) AS orders_count,
+    ROUND(AVG(o.discount_pct), 1) AS avg_discount_pct,
+    ROUND(SUM(o.net_revenue), 2) AS total_net_revenue
+FROM fact_orders o
+GROUP BY o.category
+ORDER BY total_net_revenue DESC;""",
+        "3. High-Friction Customers (4+ Support Tickets)": """SELECT
+    c.customer_id,
+    c.region,
+    c.membership_tier,
+    c.support_tickets,
+    c.last_login_days_ago,
+    ROUND(COALESCE(SUM(o.net_revenue), 0), 2) AS lifetime_spend
+FROM dim_customers c
+LEFT JOIN fact_orders o ON c.customer_id = o.customer_id
+WHERE c.support_tickets >= 4
+GROUP BY c.customer_id
+ORDER BY c.support_tickets DESC, lifetime_spend DESC;""",
+    }
+
+    selected_preset = st.selectbox("Choose a Ready-to-Run Analytical SQL Query:", list(preset_queries.keys()))
+    user_query = st.text_area("Edit or Write Custom SQL Query:", value=preset_queries[selected_preset], height=185)
+
+    if st.button("▶️ Execute SQL Query", type="primary"):
+        import time
+        t0 = time.perf_counter()
         try:
             res = pd.read_sql_query(user_query, conn)
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            st.success(f"✅ **SQL Query Executed Successfully** in `{elapsed_ms:.2f} ms` — Returned **{len(res)} rows**.")
             st.dataframe(res, use_container_width=True)
         except Exception as exc:
-            st.error(f"SQL Error: {exc}")
+            st.error(f"❌ SQL Syntax Error: {exc}")
     else:
-        st.dataframe(pd.read_sql_query(default_query, conn), use_container_width=True)
+        res = pd.read_sql_query(user_query, conn)
+        st.caption(f"Showing preview ({len(res)} rows) — edit SQL above and click **▶️ Execute SQL Query** to run.")
+        st.dataframe(res, use_container_width=True)
 
 with tab3:
     st.subheader("Random Forest Customer Churn Risk Scoring")
