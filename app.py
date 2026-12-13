@@ -1,4 +1,5 @@
 import json
+import time
 import sqlite3
 import numpy as np
 import pandas as pd
@@ -12,6 +13,23 @@ st.set_page_config(
     page_icon="📊",
     layout="wide",
 )
+
+# ---------------------------------------------------------
+# SESSION STATE INITIALIZATION (REAL STATE, NO FAKES)
+# ---------------------------------------------------------
+if "batch_seed" not in st.session_state:
+    st.session_state.batch_seed = 42
+if "uploader_key" not in st.session_state:
+    st.session_state.uploader_key = 0
+if "active_tab" not in st.session_state:
+    st.session_state.active_tab = "1️⃣ ETL Pipeline & Raw Sources"
+if "last_uploaded_files" not in st.session_state:
+    st.session_state.last_uploaded_files = None
+if "system_banner" not in st.session_state:
+    st.session_state.system_banner = None
+if "sql_exec_info" not in st.session_state:
+    st.session_state.sql_exec_info = None
+
 
 # ---------------------------------------------------------
 # 1. EXTRACT: Generate Simulated Messy CSV & JSON Sources
@@ -62,14 +80,11 @@ def generate_raw_sources(seed: int = 42):
     return raw_json_str, raw_orders_df
 
 
-# ---------------------------------------------------------
-# SIDEBAR: DATA FEEDING CONTROLS + USER GUIDE
-# ---------------------------------------------------------
-if "batch_seed" not in st.session_state:
-    st.session_state.batch_seed = 42
+sample_json_str, sample_orders_df = generate_raw_sources(seed=99)
 
-default_json_str, default_orders_df = generate_raw_sources(seed=99)
-
+# ---------------------------------------------------------
+# SIDEBAR: DATA FEEDING & REAL RESET CONTROLS
+# ---------------------------------------------------------
 with st.sidebar:
     st.header("📥 1. Feed Data Into Pipeline")
     data_mode = st.radio(
@@ -84,29 +99,57 @@ with st.sidebar:
     if data_mode == "Live Simulated Retail Batch":
         if st.button("🔄 Simulate New Day's Batch", use_container_width=True):
             st.session_state.batch_seed += 1
+            st.session_state.sql_exec_info = None
+            st.session_state.system_banner = (
+                "info",
+                f"🔄 **New Retail Batch Generated!** Simulated fresh raw logs & orders using seed `{st.session_state.batch_seed}`.",
+            )
             st.rerun()
         st.caption(f"Active simulation seed: `{st.session_state.batch_seed}` (includes intentional nulls & duplicates)")
     else:
-        uploaded_json_file = st.file_uploader("Upload Customer Logs (.json)", type=["json"])
-        uploaded_csv_file = st.file_uploader("Upload Orders Sheet (.csv)", type=["csv"])
-        st.caption("Need sample files to test uploading? Download these templates:")
+        uploaded_json_file = st.file_uploader(
+            "Upload Customer Logs (.json)",
+            type=["json"],
+            key=f"json_up_{st.session_state.uploader_key}",
+        )
+        uploaded_csv_file = st.file_uploader(
+            "Upload Orders Sheet (.csv)",
+            type=["csv"],
+            key=f"csv_up_{st.session_state.uploader_key}",
+        )
+        st.caption("Need a different test dataset? Download these sample files:")
         st.download_button(
             "⬇️ Sample Customers (.json)",
-            data=default_json_str.encode("utf-8"),
+            data=sample_json_str.encode("utf-8"),
             file_name="sample_customers.json",
             mime="application/json",
             use_container_width=True,
         )
         st.download_button(
             "⬇️ Sample Orders (.csv)",
-            data=default_orders_df.to_csv(index=False).encode("utf-8"),
+            data=sample_orders_df.to_csv(index=False).encode("utf-8"),
             file_name="sample_orders.csv",
             mime="text/csv",
             use_container_width=True,
         )
 
     st.divider()
-    st.header("🧭 2. Role & Tab Guide")
+    st.header("🧹 2. Cache & App Reset")
+    if st.button("🗑️ Clear Cache & Reset App", use_container_width=True):
+        st.cache_data.clear()
+        st.session_state.batch_seed = 42
+        st.session_state.uploader_key += 1
+        st.session_state.last_uploaded_files = None
+        st.session_state.sql_exec_info = None
+        st.session_state.system_banner = (
+            "warning",
+            "🧹 **Cache Cleared & App Reset!** All cached data and uploaded files have been wiped. Reloaded fresh default dataset (`seed=42`).",
+        )
+        st.rerun()
+    st.caption("Clears `@st.cache_data`, wipes uploaded files, and resets all tabs cleanly.")
+
+    st.divider()
+    st.header("🧭 3. Role & Tab Guide")
     st.markdown(
         """
         * **🛠️ Data Engineers (Tab 1):** Inspect raw JSON/CSV ingestion, duplicate removal, and null imputation.
@@ -116,11 +159,11 @@ with st.sidebar:
         """
     )
 
-# Resolve active raw inputs (either uploaded files or simulated batch)
+# Resolve active raw inputs
 raw_json_str, raw_orders_df = generate_raw_sources(st.session_state.batch_seed)
-source_badge = "Simulated Retail Batch"
-
+source_badge = f"Simulated Retail Batch (Seed {st.session_state.batch_seed})"
 new_upload_triggered = False
+
 if data_mode == "Upload Custom JSON / CSV Files":
     current_files = (
         uploaded_json_file.name if uploaded_json_file else None,
@@ -133,8 +176,9 @@ if data_mode == "Upload Custom JSON / CSV Files":
         raw_orders_df = pd.read_csv(uploaded_csv_file)
         source_badge = "Custom Uploaded Data"
 
-    if any(current_files) and st.session_state.get("last_uploaded_files") != current_files:
-        st.session_state["last_uploaded_files"] = current_files
+    if any(current_files) and st.session_state.last_uploaded_files != current_files:
+        st.session_state.last_uploaded_files = current_files
+        st.session_state.sql_exec_info = None
         new_upload_triggered = True
 
 
@@ -241,32 +285,47 @@ def train_churn_model(conn: sqlite3.Connection):
 
 
 # ---------------------------------------------------------
-# HEADER & SELF-EXPLANATORY STORY WALKTHROUGH
+# HEADER & PIPELINE EXECUTION
 # ---------------------------------------------------------
 st.title("📊 RetailPulse AI — End-to-End ETL Pipeline & Churn Predictor")
 st.caption(f"Active Data Source: **{source_badge}** | Raw JSON & CSV → Clean SQL Warehouse → Random Forest Churn ML")
 
-with st.expander("📖 New Here? How This App Solves a Real E-Commerce Problem (30-Second Guide)", expanded=True):
-    st.markdown(
-        """
-        **The Real-World Scenario:** Imagine an online retail brand receiving messy app logs (**JSON**) and payment order sheets (**CSV**) every day—full of duplicate rows and missing prices—while struggling to figure out why customers stop buying. Use the **left sidebar** to either simulate a new day's batch or upload your own JSON/CSV files!
-        
-        * **1️⃣ ETL Pipeline (Data Cleaning):** Automatically flattens nested JSON profiles, removes duplicate records, fills missing values, and loads clean tables into a relational SQL database.
-        * **2️⃣ SQL Warehouse (Self-Serve Analytics):** Lets analysts run instant `JOIN` and `GROUP BY` SQL queries across `dim_customers` and `fact_orders` without manual spreadsheet work.
-        * **3️⃣ AI Churn Predictor (Machine Learning):** Uses a **Random Forest** classifier to score every customer's churn risk (`0–100%`) based on inactivity, support tickets, and order frequency so retention teams can send timely offers.
-        * **4️⃣ BI Insights & Export (Executive View):** Summarizes net revenue trends and product category performance with one-click CSV report downloads.
-        """
-    )
-
 try:
+    t_pipe_start = time.perf_counter()
     conn, cust_clean, ord_clean, etl_stats = run_etl_pipeline(raw_json_str, raw_orders_df)
     ml_df, model_acc, importance_df = train_churn_model(conn)
+    pipe_ms = (time.perf_counter() - t_pipe_start) * 1000
+
     if new_upload_triggered:
-        st.toast("✅ ETL & ML Pipeline finished on your uploaded data!", icon="🚀")
-        st.success(f"✅ **Data Loaded & Processed!** Cleaned {etl_stats['clean_customers']} customers and {etl_stats['clean_orders']} orders.")
+        st.session_state.system_banner = (
+            "success",
+            f"✅ **Custom Files Processed in `{pipe_ms:.0f} ms`!** Cleaned **{etl_stats['clean_customers']} customers** & **{etl_stats['clean_orders']} orders** (`{etl_stats['duplicates_removed']}` duplicates removed) and retrained the Random Forest churn model.",
+        )
 except Exception as e:
-    st.error(f"Error processing uploaded files. Please ensure your JSON/CSV matches the sample template schema. Details: {e}")
+    st.error(f"❌ Error processing files. Please ensure your JSON/CSV matches the sample template schema. Details: {e}")
     st.stop()
+
+# Show Persistent, Honest System Banner
+if st.session_state.system_banner:
+    b_type, b_msg = st.session_state.system_banner
+    if b_type == "success":
+        st.success(b_msg)
+    elif b_type == "warning":
+        st.warning(b_msg)
+    else:
+        st.info(b_msg)
+
+with st.expander("📖 New Here? How This App Solves a Real E-Commerce Problem (30-Second Guide)", expanded=False):
+    st.markdown(
+        """
+        **The Real-World Scenario:** An online retail brand receives messy app logs (**JSON**) and order sheets (**CSV**) every day—full of duplicate rows and missing prices. Use the **left sidebar** to simulate a new day's batch, upload your own files, or click **Clear Cache & Reset App** anytime!
+        
+        * **1️⃣ ETL Pipeline:** Flattens nested JSON profiles, drops duplicates, imputes missing values, and loads clean tables into SQLite.
+        * **2️⃣ SQL Warehouse:** Run live `JOIN` & `GROUP BY` queries across `dim_customers` and `fact_orders` without page jumps.
+        * **3️⃣ AI Churn Predictor:** Scores every customer's churn risk (`0–100%`) using a **Random Forest** classifier.
+        * **4️⃣ BI Insights & Export:** Visualizes monthly revenue & category trends with 1-click CSV export.
+        """
+    )
 
 # Top Executive KPIs
 k1, k2, k3, k4 = st.columns(4)
@@ -275,18 +334,30 @@ k2.metric("Total Net Revenue", f"₹{ord_clean['net_revenue'].sum():,.0f}")
 k3.metric("High-Risk Churn Customers", f"{(ml_df['risk_segment'] == 'High Risk').sum()} / {len(ml_df)}")
 k4.metric("Random Forest Accuracy", f"{model_acc * 100:.1f}%")
 
-tab1, tab2, tab3, tab4 = st.tabs([
+st.divider()
+
+# ---------------------------------------------------------
+# STATEFUL NAVIGATION (NEVER JUMPS BACK TO TAB 1 ON CLICK!)
+# ---------------------------------------------------------
+tab_options = [
     "1️⃣ ETL Pipeline & Raw Sources",
     "2️⃣ SQL Warehouse & Live Query",
     "3️⃣ AI Churn Prediction (ML)",
     "4️⃣ BI Insights & Export",
-])
+]
+selected_tab = st.radio(
+    "Navigation",
+    tab_options,
+    key="active_tab",
+    horizontal=True,
+    label_visibility="collapsed",
+)
 
-with tab1:
+if selected_tab == "1️⃣ ETL Pipeline & Raw Sources":
     st.subheader("Extract & Transform: Multi-Source Data Ingestion")
     st.info(
-        "**What this tab does:** Shows the raw **semi-structured JSON** app profiles and **tabular CSV** order logs entering the pipeline. "
-        "Before loading into SQL, Python automatically deduplicates rows and imputes missing login days and order amounts using statistical medians."
+        f"**Active Dataset:** `{source_badge}` — Raw JSON (`{etl_stats['raw_customers']}` rows) and CSV (`{etl_stats['raw_orders']}` rows) "
+        f"cleaned into `{etl_stats['clean_customers']}` customers and `{etl_stats['clean_orders']}` orders."
     )
     c1, c2 = st.columns(2)
     with c1:
@@ -296,13 +367,8 @@ with tab1:
         st.markdown("**Raw CSV Orders Sample (With Missing Values)**")
         st.dataframe(raw_orders_df.head(8), use_container_width=True)
 
-with tab2:
+elif selected_tab == "2️⃣ SQL Warehouse & Live Query":
     st.subheader("SQL Data Warehouse (`dim_customers` + `fact_orders`)")
-    st.info(
-        "**What this tab does:** Queries the cleaned relational SQLite warehouse using standard SQL. "
-        "**Try it yourself:** Pick a preset query below OR type your own SQL and click **Execute SQL Query**."
-    )
-
     preset_queries = {
         "1. Revenue by Region & Membership Tier (JOIN + GROUP BY)": """SELECT
     c.region,
@@ -340,26 +406,25 @@ ORDER BY c.support_tickets DESC, lifetime_spend DESC;""",
     user_query = st.text_area("Edit or Write Custom SQL Query:", value=preset_queries[selected_preset], height=185)
 
     if st.button("▶️ Execute SQL Query", type="primary"):
-        import time
         t0 = time.perf_counter()
         try:
             res = pd.read_sql_query(user_query, conn)
             elapsed_ms = (time.perf_counter() - t0) * 1000
-            st.success(f"✅ **SQL Query Executed Successfully** in `{elapsed_ms:.2f} ms` — Returned **{len(res)} rows**.")
+            st.session_state.sql_exec_info = f"✅ **SQL Query Executed Successfully** in `{elapsed_ms:.2f} ms` on `{source_badge}` — Returned **{len(res)} rows**."
+            st.success(st.session_state.sql_exec_info)
             st.dataframe(res, use_container_width=True)
         except Exception as exc:
+            st.session_state.sql_exec_info = None
             st.error(f"❌ SQL Syntax Error: {exc}")
     else:
-        res = pd.read_sql_query(user_query, conn)
-        st.caption(f"Showing preview ({len(res)} rows) — edit SQL above and click **▶️ Execute SQL Query** to run.")
-        st.dataframe(res, use_container_width=True)
+        if st.session_state.sql_exec_info:
+            st.success(st.session_state.sql_exec_info)
+        else:
+            st.caption("Select a preset or edit SQL above, then click **▶️ Execute SQL Query**.")
+        st.dataframe(pd.read_sql_query(user_query, conn), use_container_width=True)
 
-with tab3:
+elif selected_tab == "3️⃣ AI Churn Prediction (ML)":
     st.subheader("Random Forest Customer Churn Risk Scoring")
-    st.info(
-        "**What this tab does:** Predicts which customers are likely to stop buying next month. "
-        "**How to use it:** Select **High Risk** in the dropdown below to isolate at-risk customers (e.g., high support tickets or 45+ days inactive) so retention teams can send targeted discount offers."
-    )
     col_a, col_b = st.columns([2, 1])
     with col_a:
         risk_filter = st.selectbox("Filter by Churn Risk Segment:", ["All", "High Risk", "Medium Risk", "Low Risk"])
@@ -374,11 +439,8 @@ with tab3:
         st.markdown("**What Drives Churn? (ML Feature Importance)**")
         st.bar_chart(importance_df.set_index("Feature"))
 
-with tab4:
+elif selected_tab == "4️⃣ BI Insights & Export":
     st.subheader("Actionable Business Intelligence & Reporting")
-    st.info(
-        "**What this tab does:** Provides leadership with a high-level revenue breakdown across months and product categories, plus a one-click CSV export of all customer churn scores."
-    )
     ch1, ch2 = st.columns(2)
     with ch1:
         st.markdown("**Monthly Net Revenue Trend**")
