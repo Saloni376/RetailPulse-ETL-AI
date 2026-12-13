@@ -146,7 +146,7 @@ with st.sidebar:
             "🧹 **Cache Cleared & App Reset!** All cached data and uploaded files have been wiped. Reloaded fresh default dataset (`seed=42`).",
         )
         st.rerun()
-    st.caption("Clears `@st.cache_data`, wipes uploaded files, and resets all tabs cleanly.")
+    st.caption("🧹 **Cache & App Reset:** Wipes your uploaded files, clears old memory, and resets everything back to default (with a confirmation banner!). *(Psst: The top-right `⋮` menu just refreshes the page and keeps your files safe.)*")
 
     st.divider()
     st.header("🧭 3. Role & Tab Guide")
