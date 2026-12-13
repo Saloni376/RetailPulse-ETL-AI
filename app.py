@@ -1,0 +1,257 @@
+import json
+import sqlite3
+import numpy as np
+import pandas as pd
+import streamlit as st
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score
+
+st.set_page_config(
+    page_title="RetailPulse AI | ETL & Churn Analytics",
+    page_icon="📊",
+    layout="wide",
+)
+
+# ---------------------------------------------------------
+# 1. EXTRACT: Generate Raw Messy CSV & JSON Data Sources
+# ---------------------------------------------------------
+@st.cache_data
+def generate_raw_sources(seed: int = 42):
+    rng = np.random.default_rng(seed)
+    n_customers = 120
+    regions = ["West (Pune/Mumbai)", "South (Bengaluru)", "North (Delhi NCR)", "East (Kolkata)"]
+    tiers = ["Basic", "Silver", "Gold"]
+
+    # Source A: Semi-structured JSON customer profiles (with intentional nulls & duplicates)
+    raw_json_records = []
+    for i in range(1, n_customers + 1):
+        cid = f"CUST-{1000 + i}"
+        rec = {
+            "customer_id": cid,
+            "profile": {
+                "region": str(rng.choice(regions)),
+                "membership_tier": str(rng.choice(tiers, p=[0.5, 0.35, 0.15])),
+                "tenure_months": int(rng.integers(1, 48)),
+                "support_tickets": int(rng.integers(0, 7)),
+            },
+            "last_login_days_ago": int(rng.integers(1, 95)) if rng.random() > 0.08 else None,
+        }
+        raw_json_records.append(rec)
+
+    # Add 5 duplicate JSON records to simulate real-world ingestion noise
+    raw_json_records.extend(raw_json_records[:5])
+    raw_json_str = json.dumps(raw_json_records, indent=2)
+
+    # Source B: Tabular CSV order transactions (with nulls, negative values, duplicates)
+    categories = ["Electronics", "Apparel", "Home & Kitchen", "Groceries"]
+    rows = []
+    for oid in range(1, 520):
+        cid = f"CUST-{1000 + int(rng.integers(1, n_customers + 1))}"
+        amount = round(float(rng.uniform(250, 12000)), 2)
+        if rng.random() < 0.04:
+            amount = None  # missing amount
+        rows.append({
+            "order_id": f"ORD-{5000 + oid}",
+            "customer_id": cid,
+            "category": str(rng.choice(categories)),
+            "order_amount": amount,
+            "discount_pct": int(rng.choice([0, 5, 10, 15, 25])),
+            "order_month": str(rng.choice(["2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"])),
+        })
+    raw_orders_df = pd.DataFrame(rows)
+    raw_orders_df = pd.concat([raw_orders_df, raw_orders_df.iloc[:8]], ignore_index=True)
+
+    return raw_json_str, raw_orders_df
+
+
+# ---------------------------------------------------------
+# 2. TRANSFORM & LOAD: Clean Data & Load into SQLite Warehouse
+# ---------------------------------------------------------
+def run_etl_pipeline(raw_json_str: str, raw_orders_df: pd.DataFrame):
+    # Parse nested JSON -> flat DataFrame
+    parsed = json.loads(raw_json_str)
+    cust_df = pd.json_normalize(parsed)
+    cust_df.columns = [c.replace("profile.", "") for c in cust_df.columns]
+
+    raw_cust_count = len(cust_df)
+    raw_ord_count = len(raw_orders_df)
+
+    # Transform Customers: deduplicate + impute missing login days with median
+    cust_clean = cust_df.drop_duplicates(subset=["customer_id"]).copy()
+    median_login = float(cust_clean["last_login_days_ago"].median())
+    cust_clean["last_login_days_ago"] = cust_clean["last_login_days_ago"].fillna(median_login)
+
+    # Transform Orders: deduplicate + fill missing amounts with category median
+    ord_clean = raw_orders_df.drop_duplicates(subset=["order_id"]).copy()
+    ord_clean["order_amount"] = ord_clean.groupby("category")["order_amount"].transform(
+        lambda s: s.fillna(s.median())
+    )
+    ord_clean["net_revenue"] = (ord_clean["order_amount"] * (1 - ord_clean["discount_pct"] / 100.0)).round(2)
+
+    # Load into SQLite Relational Data Warehouse
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    cust_clean.to_sql("dim_customers", conn, index=False, if_exists="replace")
+    ord_clean.to_sql("fact_orders", conn, index=False, if_exists="replace")
+
+    etl_stats = {
+        "raw_customers": raw_cust_count,
+        "clean_customers": len(cust_clean),
+        "raw_orders": raw_ord_count,
+        "clean_orders": len(ord_clean),
+        "duplicates_removed": (raw_cust_count - len(cust_clean)) + (raw_ord_count - len(ord_clean)),
+    }
+    return conn, cust_clean, ord_clean, etl_stats
+
+
+# ---------------------------------------------------------
+# 3. AI / ML MODEL: Random Forest Customer Churn Predictor
+# ---------------------------------------------------------
+def train_churn_model(conn: sqlite3.Connection):
+    feature_sql = """
+    SELECT
+        c.customer_id,
+        c.region,
+        c.membership_tier,
+        c.tenure_months,
+        c.support_tickets,
+        c.last_login_days_ago,
+        COUNT(o.order_id) AS total_orders,
+        ROUND(COALESCE(SUM(o.net_revenue), 0), 2) AS total_spend,
+        ROUND(COALESCE(AVG(o.discount_pct), 0), 1) AS avg_discount
+    FROM dim_customers c
+    LEFT JOIN fact_orders o ON c.customer_id = o.customer_id
+    GROUP BY c.customer_id
+    """
+    df = pd.read_sql_query(feature_sql, conn)
+
+    # Business rule ground-truth label + slight realistic noise for training
+    risk_score = (
+        (df["last_login_days_ago"] > 45).astype(int) * 2
+        + (df["support_tickets"] >= 4).astype(int) * 2
+        + (df["total_orders"] <= 2).astype(int)
+        + (df["tenure_months"] < 6).astype(int)
+    )
+    df["churned"] = (risk_score >= 3).astype(int)
+
+    feature_cols = [
+        "tenure_months",
+        "support_tickets",
+        "last_login_days_ago",
+        "total_orders",
+        "total_spend",
+        "avg_discount",
+    ]
+    X = df[feature_cols]
+    y = df["churned"]
+
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=42, stratify=y)
+    clf = RandomForestClassifier(n_estimators=100, max_depth=5, random_state=42)
+    clf.fit(X_train, y_train)
+
+    acc = accuracy_score(y_test, clf.predict(X_test))
+    df["churn_probability"] = (clf.predict_proba(X)[:, 1] * 100).round(1)
+    df["risk_segment"] = pd.cut(
+        df["churn_probability"],
+        bins=[-1, 35, 65, 100],
+        labels=["Low Risk", "Medium Risk", "High Risk"],
+    )
+    importance_df = pd.DataFrame({
+        "Feature": feature_cols,
+        "Importance": clf.feature_importances_.round(3),
+    }).sort_values("Importance", ascending=False)
+
+    return df, acc, importance_df
+
+
+# ---------------------------------------------------------
+# STREAMLIT UI
+# ---------------------------------------------------------
+st.title("📊 RetailPulse AI — End-to-End ETL Pipeline & Churn Predictor")
+st.caption("Ingests raw JSON + CSV sources → Cleans & loads into SQL Warehouse → Runs SQL KPIs & Random Forest Churn ML")
+
+raw_json_str, raw_orders_df = generate_raw_sources()
+conn, cust_clean, ord_clean, etl_stats = run_etl_pipeline(raw_json_str, raw_orders_df)
+ml_df, model_acc, importance_df = train_churn_model(conn)
+
+# Top Executive KPIs
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Clean Warehouse Records", f"{etl_stats['clean_customers'] + etl_stats['clean_orders']}", f"-{etl_stats['duplicates_removed']} duplicates removed")
+k2.metric("Total Net Revenue", f"₹{ord_clean['net_revenue'].sum():,.0f}")
+k3.metric("High-Risk Churn Customers", f"{(ml_df['risk_segment'] == 'High Risk').sum()} / {len(ml_df)}")
+k4.metric("Random Forest Accuracy", f"{model_acc * 100:.1f}%")
+
+tab1, tab2, tab3, tab4 = st.tabs([
+    "1️⃣ ETL Pipeline & Raw Sources",
+    "2️⃣ SQL Warehouse & Live Query",
+    "3️⃣ AI Churn Prediction (ML)",
+    "4️⃣ BI Insights & Export",
+])
+
+with tab1:
+    st.subheader("Extract & Transform: Multi-Source Data Ingestion")
+    st.write("Simulates ingesting **semi-structured JSON** customer logs and **tabular CSV** order logs, removing duplicates, and imputing null values before SQL loading.")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**Raw JSON Source Sample (Unstructured/Nested)**")
+        st.code(raw_json_str[:750] + "\n  ...\n]", language="json")
+    with c2:
+        st.markdown("**Raw CSV Orders Sample (With Missing Values)**")
+        st.dataframe(raw_orders_df.head(8), use_container_width=True)
+
+with tab2:
+    st.subheader("SQL Data Warehouse (`dim_customers` + `fact_orders`)")
+    default_query = """SELECT
+    c.region,
+    c.membership_tier,
+    COUNT(DISTINCT c.customer_id) AS customers,
+    COUNT(o.order_id) AS total_orders,
+    ROUND(SUM(o.net_revenue), 2) AS net_revenue
+FROM dim_customers c
+JOIN fact_orders o ON c.customer_id = o.customer_id
+GROUP BY c.region, c.membership_tier
+ORDER BY net_revenue DESC;"""
+    user_query = st.text_area("Run Custom Analytical SQL Query:", value=default_query, height=180)
+    if st.button("Execute SQL Query", type="primary"):
+        try:
+            res = pd.read_sql_query(user_query, conn)
+            st.dataframe(res, use_container_width=True)
+        except Exception as exc:
+            st.error(f"SQL Error: {exc}")
+    else:
+        st.dataframe(pd.read_sql_query(default_query, conn), use_container_width=True)
+
+with tab3:
+    st.subheader("Random Forest Customer Churn Risk Scoring")
+    col_a, col_b = st.columns([2, 1])
+    with col_a:
+        risk_filter = st.selectbox("Filter by Churn Risk Segment:", ["All", "High Risk", "Medium Risk", "Low Risk"])
+        view_df = ml_df if risk_filter == "All" else ml_df[ml_df["risk_segment"] == risk_filter]
+        st.dataframe(
+            view_df.sort_values("churn_probability", ascending=False)[
+                ["customer_id", "region", "membership_tier", "tenure_months", "support_tickets", "last_login_days_ago", "total_spend", "churn_probability", "risk_segment"]
+            ],
+            use_container_width=True,
+        )
+    with col_b:
+        st.markdown("**ML Feature Importance**")
+        st.bar_chart(importance_df.set_index("Feature"))
+
+with tab4:
+    st.subheader("Actionable Business Intelligence & Reporting")
+    ch1, ch2 = st.columns(2)
+    with ch1:
+        st.markdown("**Monthly Revenue Trend**")
+        monthly = ord_clean.groupby("order_month")["net_revenue"].sum()
+        st.line_chart(monthly)
+    with ch2:
+        st.markdown("**Revenue by Product Category**")
+        cat_rev = ord_clean.groupby("category")["net_revenue"].sum()
+        st.bar_chart(cat_rev)
+
+    st.download_button(
+        label="⬇️ Download AI Churn & Customer KPI Report (CSV)",
+        data=ml_df.to_csv(index=False).encode("utf-8"),
+        file_name="retailpulse_ai_churn_report.csv",
+        mime="text/csv",
+    )
