@@ -14,6 +14,27 @@ st.set_page_config(
 )
 
 # ---------------------------------------------------------
+# SIDEBAR: SELF-EXPLANATORY USER & ROLE GUIDE
+# ---------------------------------------------------------
+with st.sidebar:
+    st.header("🧭 Quick Navigation Guide")
+    st.markdown(
+        """
+        **What is RetailPulse AI?**  
+        An end-to-end retail data engineering & AI dashboard that turns messy app logs and order sheets into churn predictions and revenue insights.
+
+        ---
+        **Who uses which tab?**
+        * **🛠️ Data Engineers (Tab 1):** Inspect raw JSON/CSV ingestion, duplicate removal, and null imputation.
+        * **🔎 Data Analysts (Tab 2):** Run live SQL `JOIN` & `GROUP BY` queries on cleaned warehouse tables.
+        * **🎯 Retention Managers (Tab 3):** Spot high-risk customers about to churn and export targeted offer lists.
+        * **📈 Founders & Ops (Tab 4):** Track monthly net revenue and top-performing product categories.
+        """
+    )
+    st.info("💡 **Tip:** Everything runs automatically on live simulated retail data—click any tab to explore!")
+
+
+# ---------------------------------------------------------
 # 1. EXTRACT: Generate Raw Messy CSV & JSON Data Sources
 # ---------------------------------------------------------
 @st.cache_data
@@ -23,7 +44,6 @@ def generate_raw_sources(seed: int = 42):
     regions = ["West (Pune/Mumbai)", "South (Bengaluru)", "North (Delhi NCR)", "East (Kolkata)"]
     tiers = ["Basic", "Silver", "Gold"]
 
-    # Source A: Semi-structured JSON customer profiles (with intentional nulls & duplicates)
     raw_json_records = []
     for i in range(1, n_customers + 1):
         cid = f"CUST-{1000 + i}"
@@ -39,18 +59,16 @@ def generate_raw_sources(seed: int = 42):
         }
         raw_json_records.append(rec)
 
-    # Add 5 duplicate JSON records to simulate real-world ingestion noise
     raw_json_records.extend(raw_json_records[:5])
     raw_json_str = json.dumps(raw_json_records, indent=2)
 
-    # Source B: Tabular CSV order transactions (with nulls, negative values, duplicates)
     categories = ["Electronics", "Apparel", "Home & Kitchen", "Groceries"]
     rows = []
     for oid in range(1, 520):
         cid = f"CUST-{1000 + int(rng.integers(1, n_customers + 1))}"
         amount = round(float(rng.uniform(250, 12000)), 2)
         if rng.random() < 0.04:
-            amount = None  # missing amount
+            amount = None
         rows.append({
             "order_id": f"ORD-{5000 + oid}",
             "customer_id": cid,
@@ -69,7 +87,6 @@ def generate_raw_sources(seed: int = 42):
 # 2. TRANSFORM & LOAD: Clean Data & Load into SQLite Warehouse
 # ---------------------------------------------------------
 def run_etl_pipeline(raw_json_str: str, raw_orders_df: pd.DataFrame):
-    # Parse nested JSON -> flat DataFrame
     parsed = json.loads(raw_json_str)
     cust_df = pd.json_normalize(parsed)
     cust_df.columns = [c.replace("profile.", "") for c in cust_df.columns]
@@ -77,19 +94,16 @@ def run_etl_pipeline(raw_json_str: str, raw_orders_df: pd.DataFrame):
     raw_cust_count = len(cust_df)
     raw_ord_count = len(raw_orders_df)
 
-    # Transform Customers: deduplicate + impute missing login days with median
     cust_clean = cust_df.drop_duplicates(subset=["customer_id"]).copy()
     median_login = float(cust_clean["last_login_days_ago"].median())
     cust_clean["last_login_days_ago"] = cust_clean["last_login_days_ago"].fillna(median_login)
 
-    # Transform Orders: deduplicate + fill missing amounts with category median
     ord_clean = raw_orders_df.drop_duplicates(subset=["order_id"]).copy()
     ord_clean["order_amount"] = ord_clean.groupby("category")["order_amount"].transform(
         lambda s: s.fillna(s.median())
     )
     ord_clean["net_revenue"] = (ord_clean["order_amount"] * (1 - ord_clean["discount_pct"] / 100.0)).round(2)
 
-    # Load into SQLite Relational Data Warehouse
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     cust_clean.to_sql("dim_customers", conn, index=False, if_exists="replace")
     ord_clean.to_sql("fact_orders", conn, index=False, if_exists="replace")
@@ -125,7 +139,6 @@ def train_churn_model(conn: sqlite3.Connection):
     """
     df = pd.read_sql_query(feature_sql, conn)
 
-    # Business rule ground-truth label + slight realistic noise for training
     risk_score = (
         (df["last_login_days_ago"] > 45).astype(int) * 2
         + (df["support_tickets"] >= 4).astype(int) * 2
@@ -165,10 +178,22 @@ def train_churn_model(conn: sqlite3.Connection):
 
 
 # ---------------------------------------------------------
-# STREAMLIT UI
+# HEADER & SELF-EXPLANATORY STORY WALKTHROUGH
 # ---------------------------------------------------------
 st.title("📊 RetailPulse AI — End-to-End ETL Pipeline & Churn Predictor")
-st.caption("Ingests raw JSON + CSV sources → Cleans & loads into SQL Warehouse → Runs SQL KPIs & Random Forest Churn ML")
+st.caption("From messy raw JSON & CSV retail logs → Clean SQL Warehouse → AI Customer Churn Prediction & Executive BI")
+
+with st.expander("📖 New Here? How This App Solves a Real E-Commerce Problem (30-Second Guide)", expanded=True):
+    st.markdown(
+        """
+        **The Real-World Scenario:** Imagine an online retail brand receiving messy app logs (**JSON**) and payment order sheets (**CSV**) every day—full of duplicate rows and missing prices—while struggling to figure out why customers stop buying.
+        
+        * **1️⃣ ETL Pipeline (Data Cleaning):** Automatically flattens nested JSON profiles, removes duplicate records, fills missing values, and loads clean tables into a relational SQL database.
+        * **2️⃣ SQL Warehouse (Self-Serve Analytics):** Lets analysts run instant `JOIN` and `GROUP BY` SQL queries across `dim_customers` and `fact_orders` without manual spreadsheet work.
+        * **3️⃣ AI Churn Predictor (Machine Learning):** Uses a **Random Forest** classifier to score every customer's churn risk (`0–100%`) based on inactivity, support tickets, and order frequency so retention teams can send timely offers.
+        * **4️⃣ BI Insights & Export (Executive View):** Summarizes net revenue trends and product category performance with one-click CSV report downloads.
+        """
+    )
 
 raw_json_str, raw_orders_df = generate_raw_sources()
 conn, cust_clean, ord_clean, etl_stats = run_etl_pipeline(raw_json_str, raw_orders_df)
@@ -190,10 +215,13 @@ tab1, tab2, tab3, tab4 = st.tabs([
 
 with tab1:
     st.subheader("Extract & Transform: Multi-Source Data Ingestion")
-    st.write("Simulates ingesting **semi-structured JSON** customer logs and **tabular CSV** order logs, removing duplicates, and imputing null values before SQL loading.")
+    st.info(
+        "**What this tab does:** Simulates ingesting raw **semi-structured JSON** app profiles and **tabular CSV** order logs. "
+        "Before loading into SQL, Python automatically deduplicates rows and imputes missing login days and order amounts using statistical medians."
+    )
     c1, c2 = st.columns(2)
     with c1:
-        st.markdown("**Raw JSON Source Sample (Unstructured/Nested)**")
+        st.markdown("**Raw JSON Source Sample (Nested App Logs)**")
         st.code(raw_json_str[:750] + "\n  ...\n]", language="json")
     with c2:
         st.markdown("**Raw CSV Orders Sample (With Missing Values)**")
@@ -201,6 +229,10 @@ with tab1:
 
 with tab2:
     st.subheader("SQL Data Warehouse (`dim_customers` + `fact_orders`)")
+    st.info(
+        "**What this tab does:** Queries the cleaned relational SQLite warehouse using standard SQL. "
+        "**Try it yourself:** Edit the SQL query below (e.g., filter by `WHERE c.membership_tier = 'Gold'` or group by `o.category`) and click **Execute SQL Query**."
+    )
     default_query = """SELECT
     c.region,
     c.membership_tier,
@@ -223,6 +255,10 @@ ORDER BY net_revenue DESC;"""
 
 with tab3:
     st.subheader("Random Forest Customer Churn Risk Scoring")
+    st.info(
+        "**What this tab does:** Predicts which customers are likely to stop buying next month. "
+        "**How to use it:** Select **High Risk** in the dropdown below to isolate at-risk customers (e.g., high support tickets or 45+ days inactive) so retention teams can send targeted discount offers."
+    )
     col_a, col_b = st.columns([2, 1])
     with col_a:
         risk_filter = st.selectbox("Filter by Churn Risk Segment:", ["All", "High Risk", "Medium Risk", "Low Risk"])
@@ -234,18 +270,21 @@ with tab3:
             use_container_width=True,
         )
     with col_b:
-        st.markdown("**ML Feature Importance**")
+        st.markdown("**What Drives Churn? (ML Feature Importance)**")
         st.bar_chart(importance_df.set_index("Feature"))
 
 with tab4:
     st.subheader("Actionable Business Intelligence & Reporting")
+    st.info(
+        "**What this tab does:** Provides leadership with a high-level revenue breakdown across months and product categories, plus a one-click CSV export of all customer churn scores."
+    )
     ch1, ch2 = st.columns(2)
     with ch1:
-        st.markdown("**Monthly Revenue Trend**")
+        st.markdown("**Monthly Net Revenue Trend**")
         monthly = ord_clean.groupby("order_month")["net_revenue"].sum()
         st.line_chart(monthly)
     with ch2:
-        st.markdown("**Revenue by Product Category**")
+        st.markdown("**Net Revenue by Product Category**")
         cat_rev = ord_clean.groupby("category")["net_revenue"].sum()
         st.bar_chart(cat_rev)
 
